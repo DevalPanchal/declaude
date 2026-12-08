@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "declaude"
+dynamic = ["version"]
+description = "Scan your GitHub repositories for Claude co-author trailers and rewrite them out of history, locally and safely."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "DevalPanchal" }]
+keywords = ["git", "github", "git-filter-repo", "claude", "commit-history", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = [
+    "requests>=2.32",
+    "rich>=13.7",
+    "questionary>=2.0",
+    "git-filter-repo>=2.45",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "bandit>=1.7.9",
+    "pip-audit>=2.7",
+]
+
+[project.scripts]
+declaude = "declaude.cli:main"
+
+[tool.hatch.version]
+path = "src/declaude/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/declaude"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: runs real git / git-filter-repo against local temporary repositories",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
+# S603 flags every subprocess call, including list-form calls with shell=False (which is
+# what this project requires). shell=True is still caught by S602/S604.
+ignore = ["S603"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "S607"]
+
+[tool.bandit]
+exclude_dirs = ["tests"]
+# B404: importing subprocess; B603: subprocess call without shell=True. Both are the
+# intended, safe pattern here. B602/B604/B605 (shell=True and friends) remain enabled.
+skips = ["B404", "B603"]

@@ -1,1 +1,16 @@
-*document*
+# Local planning docs stay out of the repo; published docs are re-included.
+*.md
+!README.md
+!SECURITY.md
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
