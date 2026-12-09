@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 
 from rich.console import Console
 from rich.table import Table
@@ -158,3 +159,54 @@ def render_plan(
     console.print(Text("This rewrites published history:", style="bold"))
     for warning in REWRITE_WARNINGS:
         console.print(Text(f"  - {warning}"))
+
+
+# Summary statuses beyond the rewriter's pushed / unchanged / failed.
+STATUS_SKIPPED = "skipped"
+STATUS_UNKNOWN = "unknown"
+
+_STATUS_STYLES = {
+    "pushed": "green",
+    "unchanged": "dim",
+    "failed": "bold red",
+    STATUS_SKIPPED: "yellow",
+    STATUS_UNKNOWN: "bold magenta",
+}
+
+
+@dataclass(frozen=True)
+class SummaryRow:
+    name: str
+    status: str
+    detail: str = ""
+
+
+def render_summary(console: Console, rows: Sequence[SummaryRow]) -> None:
+    """Final table: what was pushed, what failed (and why), what was skipped."""
+    if not rows:
+        return
+    table = Table(title="Summary", title_justify="left")
+    table.add_column("Repository", no_wrap=True)
+    table.add_column("Result")
+    table.add_column("Details")
+    for row in rows:
+        table.add_row(
+            safe(row.name, 100),
+            Text(row.status, style=_STATUS_STYLES.get(row.status, "")),
+            safe(row.detail, 300),
+        )
+    console.print(table)
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row.status] = counts.get(row.status, 0) + 1
+    order = ["pushed", "failed", STATUS_UNKNOWN, STATUS_SKIPPED, "unchanged"]
+    parts = [f"{counts[s]} {s}" for s in order if counts.get(s)]
+    console.print(Text(", ".join(parts) + ".", style="bold"))
+
+
+def render_failure_detail(console: Console, detail: str, max_lines: int = 15) -> None:
+    """Git's (redacted, cleaned) output under a failed repository, dimmed."""
+    for line in detail.splitlines()[-max_lines:]:
+        cleaned = clean_text(line, 200)
+        if cleaned:
+            console.print(Text(f"    {cleaned}", style="dim"))

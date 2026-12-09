@@ -27,7 +27,17 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
 from declaude import __version__
 from declaude.auth import AuthError, RedactingFilter, redact, redact_exception, resolve_token
 from declaude.cleanup import Terminated, sigterm_raises
-from declaude.display import make_console, render_plan, render_report, render_skipped
+from declaude.display import (
+    STATUS_SKIPPED,
+    STATUS_UNKNOWN,
+    SummaryRow,
+    make_console,
+    render_failure_detail,
+    render_plan,
+    render_report,
+    render_skipped,
+    render_summary,
+)
 from declaude.github_api import (
     GitHubAuthError,
     GitHubClient,
@@ -37,7 +47,15 @@ from declaude.github_api import (
     validate_repo_name,
 )
 from declaude.preflight import PreflightError, run_preflight
-from declaude.rewriter import Git, ScanResult, scan_repo
+from declaude.rewriter import (
+    STATUS_FAILED,
+    STATUS_PUSHED,
+    Git,
+    RewriteResult,
+    ScanResult,
+    rewrite_repo,
+    scan_repo,
+)
 from declaude.trailers import PatternError, compile_pattern
 
 EXIT_OK = 0
@@ -282,6 +300,55 @@ def scan_repos(session: Session, repos: list[Repo]) -> list[ScanResult]:
         )
 
 
+def _describe_result(result: RewriteResult) -> str:
+    if result.status == STATUS_PUSHED:
+        return (
+            f"{result.commits_rewritten} commit(s) rewritten, "
+            f"{result.refs_updated} branch(es)/tag(s) updated"
+        )
+    return result.reason
+
+
+def interrupted_message(repo: Repo) -> str:
+    return (
+        f"Interrupted while rewriting {repo.full_name}. Its state is unknown: the push is "
+        "atomic, so either every branch and tag was updated or none were. Run "
+        f"`declaude --dry-run --repo {repo.name}` to see where it ended up."
+    )
+
+
+def rewrite_selected(
+    session: Session, selected: list[Repo], console
+) -> tuple[list[SummaryRow], BaseException | None]:
+    """Rewrite and push one repository at a time; a failure doesn't stop the others.
+
+    Each repository's temporary clone is deleted before the next one starts. On Ctrl+C
+    or SIGTERM, the repository in progress is reported as unknown and the rest as
+    skipped; the interrupt is returned so the caller can print the summary first.
+    """
+    git = make_git(session)
+    rows: list[SummaryRow] = []
+    for index, repo in enumerate(selected, start=1):
+        console.print(f"[{index}/{len(selected)}] Rewriting {repo.full_name}...", markup=False)
+        try:
+            result = rewrite_repo(git, repo.clone_url, repo.name, session.args.pattern)
+        except (KeyboardInterrupt, Terminated) as exc:
+            rows.append(SummaryRow(repo.full_name, STATUS_UNKNOWN, "interrupted during rewrite"))
+            rows += [
+                SummaryRow(r.full_name, STATUS_SKIPPED, "not started (interrupted)")
+                for r in selected[index:]
+            ]
+            console.print(interrupted_message(repo), markup=False, soft_wrap=True)
+            return rows, exc
+        detail = _describe_result(result)
+        console.print(f"    {result.status}: {detail}", markup=False, highlight=False)
+        if result.status == STATUS_FAILED:
+            log.debug("%s failed: %s", repo.full_name, result.detail)
+            render_failure_detail(console, result.detail)
+        rows.append(SummaryRow(repo.full_name, result.status, detail))
+    return rows, None
+
+
 def run(args: argparse.Namespace) -> int:
     try:
         session = prepare(args)
@@ -331,11 +398,23 @@ def run(args: argparse.Namespace) -> int:
             console.print("Aborted; nothing was changed.")
             return EXIT_FAILURE if scan_failed else EXIT_OK
 
-        print(
-            "declaude: rewriting is not implemented yet; use --dry-run for now.",
-            file=sys.stderr,
-        )
-        return EXIT_FAILURE
+        by_name = {repo.name: repo for repo in repos}
+        rows, interrupt = rewrite_selected(session, [by_name[r.name] for r in selected], console)
+        picked = {r.name for r in selected}
+        rows += [
+            SummaryRow(by_name[r.name].full_name, STATUS_SKIPPED, "not selected")
+            for r in affected
+            if r.name not in picked
+        ]
+        rows += [
+            SummaryRow(by_name[r.name].full_name, STATUS_FAILED, f"scan failed: {r.error}")
+            for r in results
+            if r.error
+        ]
+        render_summary(console, rows)
+        if interrupt is not None:
+            raise interrupt
+        return EXIT_FAILURE if any(row.status == STATUS_FAILED for row in rows) else EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -20,7 +20,7 @@ from declaude.github_api import (
     TokenInfo,
 )
 from declaude.preflight import PreflightError
-from declaude.rewriter import ScanResult
+from declaude.rewriter import RewriteResult, ScanResult
 
 LOGIN = "octo"
 
@@ -94,9 +94,25 @@ def fake_env(monkeypatch):
     SCANS.clear()
     monkeypatch.setattr(cli, "scan_repo", fake_scan)
     monkeypatch.setattr(cli, "is_interactive", lambda: True)
+    REWRITES.clear()
+    REWRITE_CALLS.clear()
+    monkeypatch.setattr(cli, "rewrite_repo", fake_rewrite)
     monkeypatch.setattr(cli, "prompt_select", unexpected_prompt)
     monkeypatch.setattr(cli, "prompt_confirm", unexpected_prompt)
     return FakeClient
+
+
+# Rewrite outcome per repository name for fake_rewrite: a RewriteResult or an exception.
+REWRITES: dict[str, object] = {}
+REWRITE_CALLS: list[str] = []
+
+
+def fake_rewrite(git, url, name, pattern=None, **kwargs) -> RewriteResult:
+    REWRITE_CALLS.append(name)
+    outcome = REWRITES.get(name)
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome or RewriteResult(name, "pushed", commits_rewritten=2, refs_updated=1)
 
 
 def unexpected_prompt(*args, **kwargs):
@@ -503,3 +519,151 @@ def test_prompt_confirm_defaults_to_no(monkeypatch):
 
     monkeypatch.setattr(questionary, "confirm", confirm)
     assert cli.prompt_confirm("Sure?") is False
+
+
+# --- rewriting, keep going, summary (#11) ----------------------------------------------
+
+
+@pytest.fixture
+def three_affected(fake_env, monkeypatch):
+    names = ["app", "site", "tool"]
+    monkeypatch.setattr(FakeClient, "listing", RepoListing(repos=[make_repo(n) for n in names]))
+    for n in names:
+        SCANS[n] = affected(n)
+    return fake_env
+
+
+def test_all_pushed_exits_0(three_affected, capsys):
+    assert cli.main(["--yes"]) == cli.EXIT_OK
+    assert REWRITE_CALLS == ["app", "site", "tool"]  # One at a time, in order.
+    out = capsys.readouterr().out
+    assert "[1/3] Rewriting octo/app" in out
+    assert "Summary" in out
+    assert "3 pushed." in out
+
+
+def test_a_failure_does_not_stop_the_others(three_affected, capsys):
+    REWRITES["site"] = RewriteResult(
+        "site",
+        "failed",
+        "protected branch main: GitHub refused the force-push (GH006)",
+        detail="remote: error: GH006: Protected branch update failed for refs/heads/main.",
+    )
+    assert cli.main(["--yes"]) == cli.EXIT_FAILURE
+    assert REWRITE_CALLS == ["app", "site", "tool"]
+    out = capsys.readouterr().out
+    assert "failed: protected branch main" in out
+    assert "remote: error: GH006" in out  # git's output, dimmed, under the failure
+    assert "2 pushed, 1 failed." in out
+
+
+def test_unexpected_exception_in_one_repo_does_not_stop_the_others(three_affected, capsys):
+    REWRITES["app"] = RewriteResult("app", "failed", "OSError: disk full")
+    assert cli.main(["--yes"]) == cli.EXIT_FAILURE
+    assert REWRITE_CALLS == ["app", "site", "tool"]
+
+
+def test_unselected_repos_are_listed_as_skipped(three_affected, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "prompt_select", lambda choices: ["site"])
+    monkeypatch.setattr(cli, "prompt_confirm", lambda message: True)
+    assert cli.main([]) == cli.EXIT_OK
+    assert REWRITE_CALLS == ["site"]
+    out = capsys.readouterr().out
+    assert "not selected" in out
+    assert "1 pushed, 2 skipped." in out
+
+
+def test_unchanged_repo_is_not_a_failure(three_affected, capsys):
+    REWRITES["app"] = RewriteResult("app", "unchanged", "no commits matched")
+    assert cli.main(["--yes"]) == cli.EXIT_OK
+    assert "2 pushed, 1 unchanged." in capsys.readouterr().out
+
+
+def test_scan_failure_appears_in_summary_and_exits_1(fake_env, monkeypatch, capsys):
+    monkeypatch.setattr(
+        FakeClient, "listing", RepoListing(repos=[make_repo("app"), make_repo("broken")])
+    )
+    SCANS["app"] = affected("app")
+    SCANS["broken"] = ScanResult("broken", error="network error: timed out")
+    assert cli.main(["--yes"]) == cli.EXIT_FAILURE
+    out = capsys.readouterr().out
+    assert "scan failed: network error: timed out" in out
+    assert "1 pushed, 1 failed." in out
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [(KeyboardInterrupt(), cli.EXIT_INTERRUPTED), (Terminated(15), cli.EXIT_TERMINATED)],
+)
+def test_interrupt_during_a_push_reports_unknown_state(three_affected, capsys, exc, code):
+    REWRITES["site"] = exc
+    assert cli.main(["--yes"]) == code
+    assert REWRITE_CALLS == ["app", "site"]  # Stopped; "tool" never started.
+    out = capsys.readouterr().out
+    assert "Interrupted while rewriting octo/site" in out
+    assert "either every branch and tag was updated or none were" in out
+    assert "declaude --dry-run --repo site" in out
+    assert "Summary" in out
+    assert "1 pushed, 1 unknown, 1 skipped." in out
+
+
+def test_failure_detail_is_redacted(three_affected, capsys):
+    from declaude.auth import REDACTOR
+
+    REDACTOR.add_token(FAKE_TOKEN)
+    REWRITES["app"] = RewriteResult("app", "failed", "odd", detail=f"fatal: {FAKE_TOKEN}")
+    cli.main(["--yes"])
+    captured = capsys.readouterr()
+    assert FAKE_TOKEN not in captured.out + captured.err
+
+
+@pytest.mark.integration
+def test_rewrite_end_to_end_keeps_going_past_a_protected_repo(
+    fake_env, monkeypatch, tmp_path, capsys
+):
+    """Real scan + real git-filter-repo + real pushes to local bare repos via the CLI."""
+    from declaude.auth import git_env
+    from declaude.preflight import find_git
+    from declaude.rewriter import Git, scan_repo
+
+    git_path = find_git()
+    env = {
+        **git_env(None, allow_local_paths=True),
+        "GIT_AUTHOR_NAME": "A",
+        "GIT_AUTHOR_EMAIL": "a@example.com",
+        "GIT_COMMITTER_NAME": "A",
+        "GIT_COMMITTER_EMAIL": "a@example.com",
+    }
+
+    def g(*args, cwd):
+        out = subprocess.run(
+            [git_path, *args], cwd=cwd, env=env, check=True, capture_output=True, text=True
+        )
+        return out.stdout
+
+    repos = []
+    for name in ["guarded", "open"]:
+        work, bare = tmp_path / f"{name}-work", tmp_path / f"{name}.git"
+        g("init", "-q", "-b", "main", "--", str(work), cwd=tmp_path)
+        g("commit", "-q", "--allow-empty", "-m", "Start", cwd=work)
+        msg = "Work\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
+        g("commit", "-q", "--allow-empty", "-m", msg, cwd=work)
+        g("clone", "-q", "--bare", "--", str(work), str(bare), cwd=tmp_path)
+        repos.append(Repo(**{**make_repo(name).__dict__, "clone_url": str(bare)}))
+    g("config", "receive.denyNonFastForwards", "true", cwd=tmp_path / "guarded.git")
+    guarded_before = g("rev-parse", "main", cwd=tmp_path / "guarded.git")
+
+    monkeypatch.setattr(FakeClient, "listing", RepoListing(repos=repos))
+    monkeypatch.setattr(cli, "scan_repo", scan_repo)
+    monkeypatch.setattr(cli, "rewrite_repo", __import__("declaude.rewriter").rewriter.rewrite_repo)
+    monkeypatch.setattr(cli, "run_preflight", lambda: git_path)
+    monkeypatch.setattr(
+        cli, "make_git", lambda session: Git.for_token(git_path, None, allow_local_paths=True)
+    )
+
+    assert cli.main(["--yes"]) == cli.EXIT_FAILURE
+    out = capsys.readouterr().out
+    assert "refuses force-pushes" in out
+    assert "1 pushed, 1 failed." in out
+    assert g("rev-parse", "main", cwd=tmp_path / "guarded.git") == guarded_before
+    assert "anthropic" not in g("log", "--format=%B", "main", cwd=tmp_path / "open.git")
