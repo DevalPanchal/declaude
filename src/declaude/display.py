@@ -210,3 +210,43 @@ def render_failure_detail(console: Console, detail: str, max_lines: int = 15) ->
         cleaned = clean_text(line, 200)
         if cleaned:
             console.print(Text(f"    {cleaned}", style="dim"))
+
+
+CLAUDE_SETTINGS_SNIPPET = """{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  }
+}"""
+
+
+def render_next_steps(console: Console, pushed: Sequence[Repo]) -> None:
+    """After a successful rewrite: re-sync local clones, and stop new trailers."""
+    if not pushed:
+        return
+    console.print()
+    console.print(Text("Next steps", style="bold"))
+    console.print(
+        Text("1. Your local clones still have the old history. The simplest fix is a fresh clone:")
+    )
+    for repo in pushed:
+        console.print(Text(f"     git clone {repo.clone_url}"))
+    console.print(
+        Text(
+            "   Or, in an existing clone with no unpushed work (this discards local changes "
+            "on the branch):"
+        )
+    )
+    console.print(Text("     git fetch --all --prune"))
+    console.print(Text("     git reset --hard origin/<branch>"))
+    console.print(
+        Text(
+            "2. To stop Claude Code adding the trailer to new commits, put this in "
+            "~/.claude/settings.json:"
+        )
+    )
+    for line in CLAUDE_SETTINGS_SNIPPET.splitlines():
+        console.print(Text(f"     {line}"))
+    console.print(
+        Text('   (Claude Code v2.1.281+ also accepts "attribution": false. See the README.)')
+    )

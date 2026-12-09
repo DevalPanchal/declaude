@@ -667,3 +667,37 @@ def test_rewrite_end_to_end_keeps_going_past_a_protected_repo(
     assert "1 pushed, 1 failed." in out
     assert g("rev-parse", "main", cwd=tmp_path / "guarded.git") == guarded_before
     assert "anthropic" not in g("log", "--format=%B", "main", cwd=tmp_path / "open.git")
+
+
+# --- post-run instructions (#13) -------------------------------------------------------
+
+
+def test_next_steps_after_a_successful_push(three_affected, capsys):
+    REWRITES["site"] = RewriteResult("site", "failed", "permission denied")
+    cli.main(["--yes"])
+    out = capsys.readouterr().out
+    assert "Next steps" in out
+    assert "git clone https://github.com/octo/app.git" in out
+    assert "git clone https://github.com/octo/tool.git" in out
+    assert "octo/site.git" not in out  # Failed, so its history didn't change.
+    assert "git reset --hard origin/<branch>" in out
+    assert '"attribution"' in out and '"commit": ""' in out
+    assert "~/.claude/settings.json" in out
+
+
+def test_no_next_steps_when_nothing_was_pushed(three_affected, capsys):
+    for name in ["app", "site", "tool"]:
+        REWRITES[name] = RewriteResult(name, "failed", "network error")
+    cli.main(["--yes"])
+    assert "Next steps" not in capsys.readouterr().out
+
+
+def test_no_next_steps_on_dry_run(three_affected, capsys):
+    cli.main(["--dry-run"])
+    assert "Next steps" not in capsys.readouterr().out
+
+
+def test_no_next_steps_when_interrupted(three_affected, capsys):
+    REWRITES["site"] = KeyboardInterrupt()
+    cli.main(["--yes"])
+    assert "Next steps" not in capsys.readouterr().out

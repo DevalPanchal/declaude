@@ -108,3 +108,29 @@ def test_skipped_empty_prints_nothing():
     console, buf = capture()
     render_skipped(console, [])
     assert buf.getvalue() == ""
+
+
+def test_claude_settings_snippet_is_valid_json():
+    import json
+
+    from declaude.display import CLAUDE_SETTINGS_SNIPPET
+
+    assert json.loads(CLAUDE_SETTINGS_SNIPPET) == {"attribution": {"commit": "", "pr": ""}}
+
+
+def test_next_steps_lists_only_given_repos():
+    from declaude.display import render_next_steps
+
+    console, buf = capture()
+    render_next_steps(console, [repo("app")])
+    out = buf.getvalue()
+    assert "git clone https://github.com/octo/app.git" in out
+    assert "git fetch --all --prune" in out
+
+
+def test_next_steps_empty_prints_nothing():
+    from declaude.display import render_next_steps
+
+    console, buf = capture()
+    render_next_steps(console, [])
+    assert buf.getvalue() == ""

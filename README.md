@@ -34,6 +34,32 @@ uvx declaude
 **Requirements:** Python 3.10+ and Git 2.36+ on your `PATH`. `git-filter-repo` is installed
 automatically with `declaude`.
 
+### What a dry run looks like
+
+<!-- To replace this with a terminal recording, run `vhs docs/demo.tape` (see docs/demo.tape). -->
+
+Example output, for sample repositories:
+
+```text
+$ uvx declaude --dry-run
+Repositories with matching commits
+┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Repository   ┃ Visibility ┃   Commits ┃ Sample commit subjects ┃
+┡━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ my-app       │ public     │ 12 of 340 │ Add OAuth login flow   │
+│              │            │           │ Fix flaky upload test  │
+│              │            │           │ Refactor config loader │
+│ side-project │ private    │   3 of 41 │ Initial scaffold       │
+│              │            │           │ Add CLI entry point    │
+│              │            │           │ Write README           │
+└──────────────┴────────────┴───────────┴────────────────────────┘
+15 matching commit(s) in 2 repository(ies).
+Skipped 2 repositories:
+  forks (1): upstream-lib
+  archived (1): old-blog
+Dry run: nothing was changed.
+```
+
 ## What changes, and what doesn't
 
 Only commit **messages** are edited. In every rewritten commit:
@@ -90,6 +116,27 @@ Forks and archived repositories are skipped automatically.
 | `--yes`, `-y` | Skip the interactive picker and the confirmation prompt. | off |
 | `--pattern <regex>` | Remove lines matching this Python regex instead of the default. | Claude trailers |
 
+`--dry-run` always wins: combined with `--yes`, nothing is rewritten. Without a terminal
+(for example in CI), `declaude` refuses to run unless you pass `--dry-run` or `--yes`.
+Even with `--yes`, it prints the list of repositories before rewriting them.
+
+`--pattern` is matched case-insensitively against one line at a time. It is rejected if it
+can match an empty string, because it would then match every line.
+
+### Exit codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Everything succeeded, or there was nothing to do. |
+| `1` | At least one repository failed to scan or push. The summary says why. |
+| `2` | Bad usage, Git missing or too old, or an authentication problem. |
+| `130` | Interrupted with Ctrl+C (`143` for SIGTERM). |
+
+A failure in one repository doesn't stop the others. If you interrupt `declaude` while it
+is pushing, it reports that repository's state as unknown. The push is atomic, so the
+repository was either fully updated or not changed at all. Run
+`declaude --dry-run --repo <name>` to check which.
+
 ## Authentication
 
 `declaude` looks for a token in this order:
@@ -144,6 +191,35 @@ To keep an existing clone instead, make sure it has no unpushed work, then:
 git fetch --all --prune
 git reset --hard origin/<branch>   # discards local changes on this branch
 ```
+
+`declaude` prints these steps, with the clone URL of each rewritten repository, at the
+end of a run.
+
+## Stop Claude Code adding the trailer
+
+Claude Code keeps adding attribution to new commits until you turn it off. Add this to
+`~/.claude/settings.json` (all your projects), or to `.claude/settings.json` in one
+repository:
+
+```json
+{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  }
+}
+```
+
+- `commit: ""` stops the `Co-Authored-By: Claude …` trailer on commits.
+- `pr: ""` stops the `🤖 Generated with [Claude Code](…)` line in pull request descriptions.
+- Claude Code v2.1.281 and later also accept `"attribution": false`, which turns off all
+  attribution at once. Earlier versions reject that value and ignore the whole settings
+  file, so use the object form above if you aren't sure which version you have.
+- The older `"includeCoAuthoredBy": false` setting is deprecated. Claude Code ignores it
+  once `attribution.commit` or `attribution.pr` is set.
+
+See the [`attribution` setting](https://code.claude.com/docs/en/settings) in the Claude
+Code documentation.
 
 ## How it works
 

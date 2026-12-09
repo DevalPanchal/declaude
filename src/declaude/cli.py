@@ -33,6 +33,7 @@ from declaude.display import (
     SummaryRow,
     make_console,
     render_failure_detail,
+    render_next_steps,
     render_plan,
     render_report,
     render_skipped,
@@ -414,6 +415,8 @@ def run(args: argparse.Namespace) -> int:
         render_summary(console, rows)
         if interrupt is not None:
             raise interrupt
+        full_names = {row.name for row in rows if row.status == STATUS_PUSHED}
+        render_next_steps(console, [repo for repo in repos if repo.full_name in full_names])
         return EXIT_FAILURE if any(row.status == STATUS_FAILED for row in rows) else EXIT_OK
 
 
