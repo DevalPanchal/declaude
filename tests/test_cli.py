@@ -93,7 +93,14 @@ def fake_env(monkeypatch):
     monkeypatch.setattr(FakeClient, "listing", RepoListing(repos=[make_repo("app")]))
     SCANS.clear()
     monkeypatch.setattr(cli, "scan_repo", fake_scan)
+    monkeypatch.setattr(cli, "is_interactive", lambda: True)
+    monkeypatch.setattr(cli, "prompt_select", unexpected_prompt)
+    monkeypatch.setattr(cli, "prompt_confirm", unexpected_prompt)
     return FakeClient
+
+
+def unexpected_prompt(*args, **kwargs):
+    raise AssertionError("an interactive prompt was shown")
 
 
 # Scan result per repository name for fake_scan; unknown names have no matches.
@@ -154,7 +161,7 @@ def test_preflight_failure_exits_with_usage_code(monkeypatch, capsys):
         raise PreflightError("Git was not found on your PATH.")
 
     monkeypatch.setattr(cli, "run_preflight", fail)
-    assert cli.main([]) == cli.EXIT_USAGE
+    assert cli.main(["--dry-run"]) == cli.EXIT_USAGE
     assert "Git was not found" in capsys.readouterr().err
 
 
@@ -388,3 +395,111 @@ def test_dry_run_end_to_end_with_real_git(fake_env, monkeypatch, tmp_path, capsy
     out = capsys.readouterr().out
     assert "Add thing" in out
     assert "1 of 2" in out
+
+
+# --- picking and confirming (#10) ------------------------------------------------------
+
+
+@pytest.fixture
+def two_affected(fake_env, monkeypatch):
+    monkeypatch.setattr(
+        FakeClient, "listing", RepoListing(repos=[make_repo("app"), make_repo("site")])
+    )
+    SCANS["app"] = affected("app", 2)
+    SCANS["site"] = affected("site", 5)
+    return fake_env
+
+
+def test_no_tty_without_yes_is_refused_before_anything_runs(fake_env, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "is_interactive", lambda: False)
+    assert cli.main([]) == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--yes" in err and "--dry-run" in err
+    assert fake_env.instances == []  # Not even the token was checked.
+
+
+@pytest.mark.parametrize("flags", [["--dry-run"], ["--yes"]])
+def test_no_tty_is_fine_with_dry_run_or_yes(fake_env, monkeypatch, flags):
+    monkeypatch.setattr(cli, "is_interactive", lambda: False)
+    assert cli.main(flags) == cli.EXIT_OK  # Nothing affected in the default fake.
+
+
+def test_picker_offers_affected_repos_and_confirm_defaults_to_no(two_affected, monkeypatch, capsys):
+    offered = {}
+
+    def select(choices):
+        offered["choices"] = choices
+        return ["site"]
+
+    def confirm(message):
+        offered["confirm"] = message
+        return False
+
+    monkeypatch.setattr(cli, "prompt_select", select)
+    monkeypatch.setattr(cli, "prompt_confirm", confirm)
+    assert cli.main([]) == cli.EXIT_OK
+    assert [value for _, value in offered["choices"]] == ["app", "site"]
+    assert "5 commit(s)" in offered["choices"][1][0]
+    assert "1 repository" in offered["confirm"]
+    out = capsys.readouterr().out
+    assert "About to rewrite and force-push 1 repository" in out
+    assert "octo/site" in out and "octo/app" not in out
+    assert "open pull requests" in out
+    assert "Signed commits and tags lose their signatures" in out
+    assert "Aborted; nothing was changed" in out
+
+
+def test_selecting_nothing_changes_nothing(two_affected, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "prompt_select", lambda choices: [])
+    assert cli.main([]) == cli.EXIT_OK
+    assert "No repositories selected" in capsys.readouterr().out
+
+
+def test_ctrl_c_at_the_prompt_exits_130(two_affected, monkeypatch):
+    def interrupted(choices):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "prompt_select", interrupted)
+    assert cli.main([]) == cli.EXIT_INTERRUPTED
+
+
+def test_yes_skips_prompts_but_still_lists_the_repos(two_affected, capsys):
+    cli.main(["--yes"])  # unexpected_prompt fails the test if a prompt appears
+    out = capsys.readouterr().out
+    assert "About to rewrite and force-push 2 repository(ies)" in out
+    assert "octo/app" in out and "octo/site" in out
+
+
+def test_prompt_select_has_nothing_checked(monkeypatch):
+    import questionary
+
+    seen = {}
+
+    class Question:
+        def unsafe_ask(self):
+            return ["b"]
+
+    def checkbox(message, choices):
+        seen["choices"] = choices
+        return Question()
+
+    monkeypatch.setattr(questionary, "checkbox", checkbox)
+    assert cli.prompt_select([("A", "a"), ("B", "b")]) == ["b"]
+    assert [c.checked for c in seen["choices"]] == [False, False]
+
+
+def test_prompt_confirm_defaults_to_no(monkeypatch):
+    import questionary
+
+    seen = {}
+
+    class Question:
+        def unsafe_ask(self):
+            return seen["default"]
+
+    def confirm(message, default):
+        seen["default"] = default
+        return Question()
+
+    monkeypatch.setattr(questionary, "confirm", confirm)
+    assert cli.prompt_confirm("Sure?") is False

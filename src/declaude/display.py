@@ -131,3 +131,30 @@ def render_report(
             console.print(
                 Text(f"  {clean_text(result.name, 100)}: {clean_text(result.error, 300)}")
             )
+
+
+REWRITE_WARNINGS = (
+    "Commit IDs change from the first affected commit onward, on every branch and tag.",
+    "Collaborators' clones and open pull requests based on these branches will diverge.",
+    "Signed commits and tags lose their signatures.",
+    "Old commits can stay reachable on GitHub (pull request refs, caches) for a while.",
+)
+
+
+def render_plan(
+    console: Console, selected: Sequence[ScanResult], repos: Mapping[str, Repo]
+) -> None:
+    """What is about to be rewritten and force-pushed, and what that means."""
+    console.print(
+        Text(
+            f"About to rewrite and force-push {len(selected)} repository(ies):",
+            style="bold yellow",
+        )
+    )
+    for result in selected:
+        repo = repos.get(result.name)
+        label = repo.full_name if repo else result.name
+        console.print(Text(f"  {clean_text(label, 140)}  ({result.matching} commit(s))"))
+    console.print(Text("This rewrites published history:", style="bold"))
+    for warning in REWRITE_WARNINGS:
+        console.print(Text(f"  - {warning}"))

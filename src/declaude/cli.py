@@ -21,12 +21,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
+import questionary
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
 
 from declaude import __version__
 from declaude.auth import AuthError, RedactingFilter, redact, redact_exception, resolve_token
 from declaude.cleanup import Terminated, sigterm_raises
-from declaude.display import make_console, render_report, render_skipped
+from declaude.display import make_console, render_plan, render_report, render_skipped
 from declaude.github_api import (
     GitHubAuthError,
     GitHubClient,
@@ -49,6 +50,12 @@ MIN_SCAN_WORKERS = 4
 MAX_SCAN_WORKERS = 8
 
 log = logging.getLogger("declaude")
+
+NO_TTY_HELP = (
+    "declaude needs a terminal to ask which repositories to rewrite. "
+    "Use --dry-run to only report, or --yes to rewrite every affected repository "
+    "without prompting."
+)
 
 
 class UsageError(Exception):
@@ -139,6 +146,8 @@ def prepare(args: argparse.Namespace) -> Session:
     Raises ``UsageError`` (and the auth/preflight errors) for exit code 2.
     """
     pattern = compile_pattern(args.pattern)
+    if not args.dry_run and not args.yes and not is_interactive():
+        raise UsageError(NO_TTY_HELP)
     if args.repo is not None:
         try:
             validate_repo_name(args.repo)
@@ -172,6 +181,39 @@ def list_repos(session: Session) -> tuple[list[Repo], list[tuple[str, str]]]:
         return [repo], []
     listing = session.client.list_owned_repos(login, public_only=session.public_only)
     return listing.repos, listing.skipped
+
+
+def is_interactive() -> bool:
+    """Prompts need a real terminal on both ends."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def prompt_select(choices: list[tuple[str, str]]) -> list[str]:
+    """Checkbox list of ``(label, value)``; nothing is selected by default.
+
+    Ctrl+C raises ``KeyboardInterrupt`` (``unsafe_ask``) instead of returning None.
+    """
+    selected = questionary.checkbox(
+        "Select the repositories to rewrite (space to toggle, enter to confirm):",
+        choices=[
+            questionary.Choice(title=label, value=value, checked=False) for label, value in choices
+        ],
+    ).unsafe_ask()
+    return list(selected or [])
+
+
+def prompt_confirm(message: str) -> bool:
+    """Yes/no question that defaults to No."""
+    return bool(questionary.confirm(message, default=False).unsafe_ask())
+
+
+def choose_repos(args: argparse.Namespace, affected: list[ScanResult]) -> list[ScanResult]:
+    """``--yes``: every affected repository. Otherwise ask, with nothing preselected."""
+    if args.yes:
+        return affected
+    choices = [(f"{r.name}  ({r.matching} commit(s))", r.name) for r in affected]
+    picked = set(prompt_select(choices))
+    return [r for r in affected if r.name in picked]
 
 
 def make_git(session: Session) -> Git:
@@ -275,6 +317,18 @@ def run(args: argparse.Namespace) -> int:
         if args.dry_run or not affected:
             if args.dry_run and affected:
                 console.print("Dry run: nothing was changed.")
+            return EXIT_FAILURE if scan_failed else EXIT_OK
+
+        selected = choose_repos(args, affected)
+        if not selected:
+            console.print("No repositories selected; nothing was changed.")
+            return EXIT_FAILURE if scan_failed else EXIT_OK
+
+        render_plan(console, selected, {repo.name: repo for repo in repos})
+        if not args.yes and not prompt_confirm(
+            f"Rewrite and force-push {len(selected)} repository(ies)?"
+        ):
+            console.print("Aborted; nothing was changed.")
             return EXIT_FAILURE if scan_failed else EXIT_OK
 
         print(
