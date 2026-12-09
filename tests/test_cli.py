@@ -20,6 +20,7 @@ from declaude.github_api import (
     TokenInfo,
 )
 from declaude.preflight import PreflightError
+from declaude.rewriter import ScanResult
 
 LOGIN = "octo"
 
@@ -89,7 +90,18 @@ def fake_env(monkeypatch):
     monkeypatch.setattr(cli, "run_preflight", lambda: "/usr/bin/git")
     monkeypatch.setattr(cli, "resolve_token", lambda flag=None: ResolvedToken(FAKE_TOKEN, "test"))
     monkeypatch.setattr(cli, "GitHubClient", FakeClient)
+    monkeypatch.setattr(FakeClient, "listing", RepoListing(repos=[make_repo("app")]))
+    SCANS.clear()
+    monkeypatch.setattr(cli, "scan_repo", fake_scan)
     return FakeClient
+
+
+# Scan result per repository name for fake_scan; unknown names have no matches.
+SCANS: dict[str, ScanResult] = {}
+
+
+def fake_scan(git, url, name, pattern, **kwargs) -> ScanResult:
+    return SCANS.get(name, ScanResult(name=name, total=3))
 
 
 # --- flags -----------------------------------------------------------------------------
@@ -266,3 +278,113 @@ def test_module_entry_point_runs():
     )
     assert result.returncode == 0, result.stderr
     assert __version__ in result.stdout
+
+
+# --- scan and dry-run report (#9) ------------------------------------------------------
+
+
+def affected(name: str, n: int = 2, samples=("Add parser", "Fix bug")) -> ScanResult:
+    return ScanResult(name=name, matching=n, total=10, samples=list(samples))
+
+
+def test_dry_run_reports_affected_repos(fake_env, monkeypatch, capsys):
+    monkeypatch.setattr(
+        FakeClient,
+        "listing",
+        RepoListing(
+            repos=[make_repo("app"), make_repo("secret", private=True), make_repo("clean")],
+            skipped=[("forked", "fork"), ("old", "archived"), ("bad", "invalid: odd URL")],
+        ),
+    )
+    SCANS["app"] = affected("app")
+    SCANS["secret"] = affected("secret", 1, ["Tweak"])
+    assert cli.main(["--dry-run"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "app" in out and "secret" in out
+    assert "public" in out and "private" in out
+    assert "2 of 10" in out and "1 of 10" in out
+    assert "Add parser" in out and "Tweak" in out
+    assert "3 matching commit(s) in 2 repository(ies)" in out
+    assert "forks (1): forked" in out
+    assert "archived (1): old" in out
+    assert "bad: invalid: odd URL" in out
+    assert "nothing was changed" in out
+
+
+def test_nothing_found_is_exit_0(fake_env, capsys):
+    assert cli.main(["--dry-run"]) == cli.EXIT_OK
+    assert "No matching commits found" in capsys.readouterr().out
+
+
+def test_nothing_found_without_dry_run_is_exit_0(fake_env, capsys):
+    assert cli.main(["--yes"]) == cli.EXIT_OK
+
+
+def test_scan_failure_is_reported_and_exit_1(fake_env, monkeypatch, capsys):
+    monkeypatch.setattr(
+        FakeClient, "listing", RepoListing(repos=[make_repo("app"), make_repo("broken")])
+    )
+    SCANS["app"] = affected("app")
+    SCANS["broken"] = ScanResult(name="broken", error="network error: timed out")
+    assert cli.main(["--dry-run"]) == cli.EXIT_FAILURE
+    out = capsys.readouterr().out
+    assert "Add parser" in out  # The other repository was still reported.
+    assert "broken: network error: timed out" in out
+
+
+def test_commit_subjects_cannot_inject_markup_or_escapes(fake_env, capsys):
+    SCANS["app"] = affected(
+        "app",
+        1,
+        ["[bold red]fake[/] \x1b]8;;http://evil\x07link\x1b]8;;\x07 \x1b[2Jclear‮"],
+    )
+    cli.main(["--dry-run"])
+    out = capsys.readouterr().out
+    assert "[bold red]fake[/]" in out  # Shown literally, not interpreted.
+    assert "\x1b" not in out
+    assert "‮" not in out
+    assert "evil" not in out
+
+
+@pytest.mark.integration
+def test_dry_run_end_to_end_with_real_git(fake_env, monkeypatch, tmp_path, capsys):
+    """Real scan (real git, local bare repo) through the CLI; only the API is faked."""
+    from declaude.auth import git_env
+    from declaude.preflight import find_git
+    from declaude.rewriter import Git, scan_repo
+
+    git_path = find_git()
+    env = {
+        **git_env(None, allow_local_paths=True),
+        "GIT_AUTHOR_NAME": "A",
+        "GIT_AUTHOR_EMAIL": "a@example.com",
+        "GIT_COMMITTER_NAME": "A",
+        "GIT_COMMITTER_EMAIL": "a@example.com",
+    }
+    work, bare = tmp_path / "work", tmp_path / "app.git"
+
+    def g(*args, cwd=work):
+        subprocess.run([git_path, *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+    g("init", "-q", "-b", "main", "--", str(work), cwd=tmp_path)
+    g("commit", "-q", "--allow-empty", "-m", "Start")
+    g(
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "Add thing\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+    )
+    g("clone", "-q", "--bare", "--", str(work), str(bare), cwd=tmp_path)
+
+    local = Repo(**{**make_repo("app").__dict__, "clone_url": str(bare)})
+    monkeypatch.setattr(FakeClient, "listing", RepoListing(repos=[local]))
+    monkeypatch.setattr(cli, "scan_repo", scan_repo)
+    monkeypatch.setattr(cli, "run_preflight", lambda: git_path)
+    monkeypatch.setattr(
+        cli, "make_git", lambda session: Git.for_token(git_path, None, allow_local_paths=True)
+    )
+    assert cli.main(["--dry-run"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "Add thing" in out
+    assert "1 of 2" in out

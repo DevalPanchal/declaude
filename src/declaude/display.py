@@ -1,0 +1,133 @@
+"""Terminal output: the scan report, safely rendered.
+
+Commit subjects, repository names and git error text come from outside (repository
+contents, the GitHub API, remote servers). Before display they have ANSI escapes and
+control/bidi characters removed, and they are rendered as ``rich.text.Text`` so rich
+markup in them (``[bold]``, ``[link=...]``) is shown literally, never interpreted.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+from declaude.auth import redact
+from declaude.github_api import Repo
+from declaude.rewriter import ScanResult
+
+MAX_SUBJECT_LENGTH = 72
+MAX_NAMES_PER_GROUP = 10
+
+# CSI (ESC [ ... final), OSC (ESC ] ... BEL or ESC \), and other two-byte ESC sequences.
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+)
+
+
+def clean_text(value: object, max_length: int | None = MAX_SUBJECT_LENGTH) -> str:
+    """Make untrusted text safe to print: redacted, one line, no escapes or controls."""
+    text = _ANSI_RE.sub("", redact(value))
+    out = []
+    for char in text:
+        category = unicodedata.category(char)
+        if char in "\t\n\r":
+            out.append(" ")
+        elif category in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"):
+            continue  # Controls, bidi overrides, zero-width chars, unassigned, separators.
+        else:
+            out.append(char)
+    text = " ".join("".join(out).split())
+    if max_length is not None and len(text) > max_length:
+        text = text[: max_length - 1].rstrip() + "…"
+    return text
+
+
+def safe(value: object, max_length: int | None = MAX_SUBJECT_LENGTH) -> Text:
+    """Cleaned text as a rich ``Text`` (markup is never interpreted)."""
+    return Text(clean_text(value, max_length))
+
+
+def make_console(**kwargs) -> Console:
+    # highlight=False: don't colour numbers/URLs found in untrusted strings.
+    return Console(highlight=False, **kwargs)
+
+
+_SKIP_LABELS = {
+    "fork": "forks",
+    "archived": "archived",
+    "private": "private (--public-only)",
+}
+
+
+def render_skipped(console: Console, skipped: Sequence[tuple[str, str]]) -> None:
+    """List skipped repositories grouped by reason; invalid ones with their reason."""
+    if not skipped:
+        return
+    groups: dict[str, list[str]] = {}
+    invalid: list[tuple[str, str]] = []
+    for name, reason in skipped:
+        if reason in _SKIP_LABELS:
+            groups.setdefault(reason, []).append(name)
+        else:
+            invalid.append((name, reason))
+
+    console.print(Text(f"Skipped {len(skipped)} repositories:", style="bold"))
+    for reason, names in groups.items():
+        shown = ", ".join(clean_text(n, 100) for n in names[:MAX_NAMES_PER_GROUP])
+        more = len(names) - MAX_NAMES_PER_GROUP
+        line = f"  {_SKIP_LABELS[reason]} ({len(names)}): {shown}"
+        if more > 0:
+            line += f", and {more} more"
+        console.print(Text(line))
+    for name, reason in invalid:
+        console.print(Text(f"  {clean_text(name, 100)}: {clean_text(reason, 200)}"))
+
+
+def render_report(
+    console: Console,
+    results: Iterable[ScanResult],
+    repos: Mapping[str, Repo],
+) -> None:
+    """Table of affected repositories, then any that couldn't be scanned."""
+    results = sorted(results, key=lambda r: r.name.lower())
+    affected = [r for r in results if r.affected]
+    failed = [r for r in results if r.error]
+
+    if affected:
+        table = Table(title="Repositories with matching commits", title_justify="left")
+        table.add_column("Repository", no_wrap=True)
+        table.add_column("Visibility")
+        table.add_column("Commits", justify="right")
+        table.add_column("Sample commit subjects")
+        for result in affected:
+            repo = repos.get(result.name)
+            visibility = "?" if repo is None else ("private" if repo.private else "public")
+            samples = Text("\n").join(safe(s) for s in result.samples)
+            table.add_row(
+                safe(result.name, 100),
+                visibility,
+                f"{result.matching} of {result.total}",
+                samples,
+            )
+        console.print(table)
+        total = sum(r.matching for r in affected)
+        console.print(
+            Text(f"{total} matching commit(s) in {len(affected)} repository(ies).", style="bold")
+        )
+    else:
+        console.print(Text("No matching commits found.", style="bold green"))
+
+    if failed:
+        console.print(Text(f"Could not scan {len(failed)} repository(ies):", style="bold red"))
+        for result in failed:
+            console.print(
+                Text(f"  {clean_text(result.name, 100)}: {clean_text(result.error, 300)}")
+            )
