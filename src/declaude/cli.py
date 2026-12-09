@@ -14,9 +14,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
 
 from declaude import __version__
 from declaude.auth import AuthError, RedactingFilter, redact, redact_exception, resolve_token
@@ -39,6 +44,9 @@ EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
 EXIT_TERMINATED = 143
+
+MIN_SCAN_WORKERS = 4
+MAX_SCAN_WORKERS = 8
 
 log = logging.getLogger("declaude")
 
@@ -170,14 +178,66 @@ def make_git(session: Session) -> Git:
     return Git.for_token(session.git_path, session.token)
 
 
+def scan_workers(repo_count: int, cpu_count: int | None = None) -> int:
+    """4-8 threads (scanning is network- and git-bound), never more than there are repos."""
+    cpus = cpu_count if cpu_count is not None else (os.cpu_count() or MIN_SCAN_WORKERS)
+    return max(1, min(repo_count, MAX_SCAN_WORKERS, max(MIN_SCAN_WORKERS, cpus)))
+
+
+def scan_in_parallel(
+    repos: list[Repo],
+    scan_one: Callable[[Repo], ScanResult],
+    *,
+    workers: int,
+    on_done: Callable[[ScanResult], None] = lambda result: None,
+) -> list[ScanResult]:
+    """Run ``scan_one`` on a thread pool and return results in the order of ``repos``.
+
+    Workers never print; only this (main) thread reports progress through ``on_done``,
+    so output doesn't interleave. A worker that raises becomes a result with an error.
+    On Ctrl+C, queued scans are cancelled; running ones finish and delete their clones.
+    """
+    results: dict[str, ScanResult] = {}
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="declaude-scan")
+    try:
+        futures = {executor.submit(scan_one, repo): repo for repo in repos}
+        for future in as_completed(futures):
+            repo = futures[future]
+            try:
+                result = future.result()
+            except Exception as exc:
+                result = ScanResult(name=repo.name, error=redact_exception(exc))
+            results[repo.name] = result
+            on_done(result)
+    except BaseException:
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    executor.shutdown(wait=True)
+    return [results[repo.name] for repo in repos]
+
+
 def scan_repos(session: Session, repos: list[Repo]) -> list[ScanResult]:
-    """Scan every repository. A repository that fails shows up as a result with an error."""
+    """Scan every repository concurrently, with a progress bar on stderr."""
     git = make_git(session)
-    results = []
-    for repo in repos:
-        print(f"Scanning {repo.full_name}...", file=sys.stderr)
-        results.append(scan_repo(git, repo.clone_url, repo.name, session.pattern))
-    return results
+
+    def scan_one(repo: Repo) -> ScanResult:
+        return scan_repo(git, repo.clone_url, repo.name, session.pattern)
+
+    progress = Progress(
+        TextColumn("Scanning"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        console=make_console(stderr=True),
+        transient=True,
+    )
+    with progress:
+        task = progress.add_task("scan", total=len(repos))
+        return scan_in_parallel(
+            repos,
+            scan_one,
+            workers=scan_workers(len(repos)),
+            on_done=lambda result: progress.advance(task),
+        )
 
 
 def run(args: argparse.Namespace) -> int:
