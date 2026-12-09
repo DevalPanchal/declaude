@@ -90,8 +90,12 @@ def filter_repo_command() -> list[str]:
     Running it as a module (rather than whatever ``git-filter-repo`` is first on PATH)
     guarantees the version we depend on, works on Windows without a ``python3`` shim, and
     lets the message callback import ``declaude`` from the same environment.
+
+    ``-I`` (isolated mode) keeps the current directory, ``PYTHONPATH`` and the user
+    site-packages off ``sys.path``, so the callback's ``import declaude`` can't pick up a
+    look-alike module from the repository being rewritten or the environment.
     """
-    return [sys.executable, "-m", "git_filter_repo"]
+    return [sys.executable, "-I", "-m", "git_filter_repo"]
 
 
 def run_preflight() -> str:
