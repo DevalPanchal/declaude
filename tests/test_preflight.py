@@ -94,7 +94,23 @@ def test_check_filter_repo_missing(monkeypatch):
 def test_filter_repo_command_uses_current_interpreter():
     import sys
 
-    assert preflight.filter_repo_command() == [sys.executable, "-m", "git_filter_repo"]
+    assert preflight.filter_repo_command() == [sys.executable, "-I", "-m", "git_filter_repo"]
+
+
+@pytest.mark.integration
+def test_filter_repo_command_can_import_declaude_in_isolated_mode(tmp_path):
+    """The message callback imports declaude; that must still work under ``-I``."""
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", "import declaude.trailers, git_filter_repo"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # --- integration: real git and real git-filter-repo --------------------------------
