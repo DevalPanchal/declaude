@@ -164,3 +164,15 @@ def test_only_https_transport_is_allowed(git, tmp_path, allow_local_paths, url, 
     assert result.returncode != 0
     assert f"transport '{transport}' not allowed" in result.stderr
     assert not marker.exists()
+
+
+def test_devnull_global_config_is_accepted_by_git(git, remote):
+    """GIT_CONFIG_GLOBAL is os.devnull ('/dev/null', or 'nul' on Windows); git must accept it."""
+    env = git_env(None, allow_local_paths=True)
+    assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+    result = run(git, ["config", "--global", "--list"], env, cwd=remote)
+    assert result.returncode in (0, 1), result.stderr  # 1 = empty, never a fatal error
+    assert "fatal" not in result.stderr.lower()
+    assert result.stdout == ""
+    # And normal commands work with it.
+    assert run(git, ["rev-parse", "--is-bare-repository"], env, cwd=remote).stdout.strip() == "true"
