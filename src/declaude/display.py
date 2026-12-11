@@ -58,6 +58,9 @@ def safe(value: object, max_length: int | None = MAX_SUBJECT_LENGTH) -> Text:
 
 def make_console(**kwargs) -> Console:
     # highlight=False: don't colour numbers/URLs found in untrusted strings.
+    # soft_wrap=True: plain lines (warnings, commands) are never broken mid-sentence at a
+    # guessed width (80 columns when piped); the terminal wraps them. Tables still fit.
+    kwargs.setdefault("soft_wrap", True)
     return Console(highlight=False, **kwargs)
 
 

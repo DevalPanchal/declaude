@@ -134,3 +134,15 @@ def test_next_steps_empty_prints_nothing():
     console, buf = capture()
     render_next_steps(console, [])
     assert buf.getvalue() == ""
+
+
+def test_plain_lines_are_not_hard_wrapped():
+    """Warnings and commands stay on one line even when the console is narrow."""
+    from declaude.display import REWRITE_WARNINGS, render_plan
+
+    buf = io.StringIO()
+    console = make_console(file=buf, width=40, color_system=None)
+    render_plan(console, [ScanResult("app", matching=1, total=2)], {"app": repo("app")})
+    out = buf.getvalue()
+    for warning in REWRITE_WARNINGS:
+        assert f"  - {warning}\n" in out
